@@ -34,7 +34,7 @@ use bevy_render::{
         SamplerBindingType, SamplerDescriptor, ShaderStages, SpecializedComputePipeline,
         SpecializedComputePipelines, StorageTextureAccess, TextureAspect, TextureDescriptor,
         TextureDimension, TextureFormat, TextureSampleType, TextureUsages, TextureView,
-        TextureViewDescriptor, TextureViewDimension,
+        TextureViewDescriptor, TextureViewDimension, TinyU32Immediates,
     },
     renderer::{RenderContext, RenderDevice, ViewQuery},
     texture::TextureCache,
@@ -286,6 +286,7 @@ pub struct DownsampleDepthPipeline {
     pub pipeline_id: Option<CachedComputePipelineId>,
     /// The shader asset handle.
     shader: Handle<Shader>,
+    mip_count_parameters: TinyU32Immediates,
 }
 
 impl DownsampleDepthPipeline {
@@ -297,11 +298,13 @@ impl DownsampleDepthPipeline {
     fn new(
         bind_group_layout: BindGroupLayoutDescriptor,
         shader: Handle<Shader>,
+        render_device: &RenderDevice,
     ) -> DownsampleDepthPipeline {
         DownsampleDepthPipeline {
             bind_group_layout,
             pipeline_id: None,
             shader,
+            mip_count_parameters: TinyU32Immediates::new(render_device),
         }
     }
 }
@@ -368,18 +371,22 @@ pub fn create_downsample_depth_pipelines(
         first: DownsampleDepthPipeline::new(
             standard_bind_group_layout.clone(),
             downsample_depth_shader.depth.clone(),
+            &render_device,
         ),
         second: DownsampleDepthPipeline::new(
             standard_bind_group_layout.clone(),
             downsample_depth_shader.depth.clone(),
+            &render_device,
         ),
         first_multisample: DownsampleDepthPipeline::new(
             multisampled_bind_group_layout.clone(),
             downsample_depth_shader.depth.clone(),
+            &render_device,
         ),
         second_multisample: DownsampleDepthPipeline::new(
             multisampled_bind_group_layout.clone(),
             downsample_depth_shader.depth.clone(),
+            &render_device,
         ),
         sampler,
         fallback: Depth2MipsFallback::new(
@@ -393,6 +400,13 @@ pub fn create_downsample_depth_pipelines(
         commands.insert_resource(downsample_depth_pipelines);
         return;
     }
+
+    // Share one table of mip counts across all views, including MSAA views.
+    let max_mip_count = render_device.limits().max_texture_dimension_2d.ilog2() + 1;
+    downsample_depth_pipelines
+        .first
+        .mip_count_parameters
+        .reserve(&render_device, max_mip_count + 1);
 
     // Specialize each pipeline with the appropriate
     // `DownsampleDepthPipelineKey`.
@@ -500,7 +514,7 @@ impl SpecializedComputePipeline for DownsampleDepthPipeline {
         )
         .into();
 
-        ComputePipelineDescriptor {
+        let mut descriptor = ComputePipelineDescriptor {
             label: Some(label),
             layout: vec![self.bind_group_layout.clone()],
             immediate_size: 4,
@@ -512,7 +526,10 @@ impl SpecializedComputePipeline for DownsampleDepthPipeline {
                 "downsample_depth_first".into()
             }),
             ..default()
-        }
+        };
+        self.mip_count_parameters
+            .configure_pipeline(&mut descriptor);
+        descriptor
     }
 }
 
@@ -568,6 +585,7 @@ pub fn create_depth_pyramid_dummy_texture(
 /// This will only be present on a view when occlusion culling is enabled.
 #[derive(Component)]
 pub struct ViewDepthPyramid {
+    mip_count_parameters: TinyU32Immediates,
     /// A texture view containing the entire depth texture.
     pub all_mips: TextureView,
     /// A series of texture views containing one mip level each.
@@ -638,6 +656,7 @@ impl ViewDepthPyramid {
         let depth_pyramid_all_mips = depth_pyramid.default_view.clone();
 
         Self {
+            mip_count_parameters: TinyU32Immediates::new(render_device),
             all_mips: depth_pyramid_all_mips,
             mips: depth_pyramid_mips,
             mip_count: depth_pyramid_mip_count,
@@ -710,8 +729,8 @@ impl ViewDepthPyramid {
             timestamp_writes: None,
         });
         downsample_pass.set_pipeline(downsample_depth_first_pipeline);
-        // Pass the mip count as an immediate, for simplicity.
-        downsample_pass.set_immediates(0, &self.mip_count.to_le_bytes());
+        self.mip_count_parameters
+            .set(&mut downsample_pass, self.mip_count);
         downsample_pass.set_bind_group(0, downsample_depth_bind_group, &[]);
         downsample_pass.dispatch_workgroups(
             virtual_view_size.x.div_ceil(64),
@@ -730,6 +749,7 @@ impl ViewDepthPyramid {
 pub fn prepare_view_depth_pyramids(
     mut commands: Commands,
     render_device: Res<RenderDevice>,
+    downsample_depth_pipelines: Res<DownsampleDepthPipelines>,
     mut texture_cache: ResMut<TextureCache>,
     depth_pyramid_dummy_texture: Res<DepthPyramidDummyTexture>,
     views: Query<(Entity, &ExtractedView), (With<OcclusionCulling>, Without<NoIndirectDrawing>)>,
@@ -743,14 +763,19 @@ pub fn prepare_view_depth_pyramids(
     }
 
     for (view_entity, view) in &views {
-        commands.entity(view_entity).insert(ViewDepthPyramid::new(
+        let mut pyramid = ViewDepthPyramid::new(
             &render_device,
             &mut texture_cache,
             &depth_pyramid_dummy_texture,
             view.viewport.zw(),
             "view depth pyramid texture",
             "view depth pyramid texture view",
-        ));
+        );
+        pyramid.mip_count_parameters = downsample_depth_pipelines
+            .first
+            .mip_count_parameters
+            .clone();
+        commands.entity(view_entity).insert(pyramid);
     }
 }
 
